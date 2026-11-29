@@ -1,4 +1,5 @@
 #include <charconv>
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -14,9 +15,68 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
+#include <arpa/inet.h>
+
+#pragma GCC diagnostic ignored "-Wunused-parameter" //TODO: Only for development, remove later. This is to avoid warnings for unused parameters in the handleClient function.
 
 #define MAX 80
 std::string spoolDir;
+
+void print_usage(char *programm_name);
+bool send_all(int socket_fd, const std::string &data);
+bool receive_line(int clientSocket, std::string &buffer, std::string &line);
+bool receiveMessage(int clientSocket, std::string &buffer, std::string &body);
+void createFile(std::string &subject, std::string &sender,std::string &receiver, std::string &body);
+std::vector<std::filesystem::path> list_messages(const std::string &username);
+std::string read_message(const std::string &username, const std::string &messageNumber);
+int delete_message(const std::string &username,const std::string &messageNumber);
+int runServer(int port);
+int createListeningSocket(int port);
+void handleClient(int clientSocket, std::string clientIP);
+
+
+int main(int argc, char *argv[]) {
+  char *programm_name = argv[0];
+  if (argc != 3) {
+    print_usage(programm_name);
+    return EXIT_FAILURE;
+  }
+
+  int port;
+  size_t pos; // position of parsed numbers (shows where parser stopped)
+  spoolDir = argv[2];
+
+  try {
+    port = std::stoi(argv[1], &pos);
+
+    if (strlen(argv[1]) != pos) {
+      print_usage(programm_name);
+      return EXIT_FAILURE;
+    }
+
+    if (port < 1 || port > 65535) {
+      print_usage(programm_name);
+      return EXIT_FAILURE;
+    }
+
+  } catch (std::exception &e) {
+    std::cerr << e.what() << std::endl;
+    return EXIT_FAILURE;
+  }
+
+  if (!std::filesystem::exists(spoolDir)) {
+    std::filesystem::create_directories(spoolDir);
+  }
+
+  
+  if (runServer(port) != 0) {
+    std::cerr << "connection failed qwq" << std::endl;
+    return EXIT_FAILURE;
+  } else {
+    std::cerr << "connection worki yaay" << std::endl;
+    return EXIT_SUCCESS;
+  }
+} //TODO: fehlt do a catch?
 
 void print_usage(char *programm_name) {
   fprintf(stderr, "Usage: %s <port>  <mail-spool-directoryname>\n\n",
@@ -165,17 +225,17 @@ int delete_message(const std::string &username,
   return std::remove(filepath.data());
 }
 
-int connection(int port) {
+int createListeningSocket(int port) {
   int serverSocket = socket(AF_INET, SOCK_STREAM, 0);
 
   if (serverSocket < 0) {
     std::cerr << "socket failed" << std::endl;
-    return EXIT_FAILURE;
+    return -1;
   }
 
   sockaddr_in serverAddr{}; // {} initialize it empty
   serverAddr.sin_family = AF_INET;
-  serverAddr.sin_port = htons(port);
+  serverAddr.sin_port = htons(port); //big endian, network byte order; htons = Host (byte order) To Network (byte order) Short
   serverAddr.sin_addr.s_addr = INADDR_ANY;
 
   int opt = 1;
@@ -183,21 +243,61 @@ int connection(int port) {
 
   if (bind(serverSocket, (sockaddr *)&serverAddr, sizeof(serverAddr)) != 0) {
     std::cerr << "bind failed" << std::endl; /// if 0 SUCCESS if -1 ERRROORR
-    return EXIT_FAILURE;
+    close(serverSocket);
+    return -1;
   }
 
   if (listen(serverSocket, 5) !=
       0) { // n ist the number of requests able to queue concurrenttly
     std::cerr << "listen failed" << std::endl;
+    close(serverSocket);
+    return -1;
+  }
+
+  return serverSocket;
+}
+
+int runServer(int port) {
+  int serverSocket = createListeningSocket(port);
+  if (serverSocket < 0) {
     return EXIT_FAILURE;
   }
 
-  int clientSocket = accept(serverSocket, nullptr, nullptr);
-  if (clientSocket < 0) {
-    std::cerr << "accept failed" << std::endl;
-    return EXIT_FAILURE;
+  while (true) { // TODO: CTRL+C to stop the server
+    //int clientSocket = accept(serverSocket, nullptr, nullptr); -> nullptr before blocking ip after too many user attempts was required
+    
+    sockaddr_in clientAddr{}; // {} initialize it empty 
+    socklen_t clientAddrLen = sizeof(clientAddr);
+
+    int clientSocket = accept(serverSocket, (sockaddr *)&clientAddr, &clientAddrLen);
+    if (clientSocket < 0) {
+      if (errno == EINTR) { //TODO: nomml nochluaga
+        continue;
+      }
+
+      perror("accept");
+      break;
+    }
+
+char ipBuffer[INET_ADDRSTRLEN];
+if (inet_ntop(AF_INET, &clientAddr.sin_addr,
+              ipBuffer, sizeof(ipBuffer)) == nullptr) {
+    perror("inet_ntop");
+    close(clientSocket);
+    continue;
+}
+
+    
+    handleClient(clientSocket, std::string(ipBuffer));
   }
 
+  close(serverSocket);
+  return EXIT_FAILURE;
+}
+
+
+void handleClient(int clientSocket, std::string clientIP) {
+      // Handle client requests
   std::string buffer, requestType;
   while (receive_line(clientSocket, buffer, requestType)) {
     if (requestType == "SEND") {
@@ -258,48 +358,8 @@ int connection(int port) {
   }
 
   close(clientSocket);
-  close(serverSocket);
-  return EXIT_SUCCESS;
+
 }
 
-int main(int argc, char *argv[]) {
-  char *programm_name;
-  int port;
-  size_t pos; // position of parsed numbers (shows where parser stopped)
-  spoolDir = argv[2];
-  programm_name = argv[0];
 
-  if (argc != 3) {
-    print_usage(programm_name);
-    return EXIT_FAILURE;
-  }
-  try {
-    port = std::stoi(argv[1], &pos);
 
-    if (strlen(argv[1]) != pos) {
-      print_usage(programm_name);
-      return EXIT_FAILURE;
-    }
-
-    if (port < 1 || port > 65535) {
-      print_usage(programm_name);
-      return EXIT_FAILURE;
-    }
-
-  } catch (std::exception &e) {
-    std::cerr << e.what() << std::endl;
-    return EXIT_FAILURE;
-  }
-
-  if (!std::filesystem::exists(spoolDir)) {
-    std::filesystem::create_directories(spoolDir);
-  }
-
-  if (connection(port) != 0) {
-    std::cerr << "connection failed qwq" << std::endl;
-    return EXIT_FAILURE;
-  } else {
-    std::cerr << "connection worki yaay" << std::endl;
-    return EXIT_SUCCESS;
-  }
-}
