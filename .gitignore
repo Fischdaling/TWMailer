@@ -1,0 +1,13 @@
+# Compiled executables
+/twmailer-client
+/twmailer-server
+
+# Object files
+*.o
+
+# Runtime mail storage
+/mail-spool/
+
+# Personal notes
+/Notizen_JANA
+
