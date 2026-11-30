@@ -313,8 +313,9 @@ int runServer(int port) {
 
 bool authenticateLdap(const std::string& username,
                       const std::string& password) {
+  // https://linux.die.net/man/3/ldap
 
-  //Step 1: Validate username and password format -> ccddcddd                   
+  // Step 1: Validate username and password format -> ccddcddd
   const auto isLowercaseLetter = [](char value) {
     return value >= 'a' && value <= 'z';
   };
@@ -328,77 +329,144 @@ bool authenticateLdap(const std::string& username,
     return false;
   }
 
-  //Step 2:
-  LDAP* ldapHandle = nullptr;
-  int result = ldap_initialize(&ldapHandle, LDAP_URI);
-  
-  if (result != LDAP_SUCCESS) {
-    std::cerr << "LDAP initialization failed: " << ldap_err2string(result)
+  // Step 2: setup LDAP connection
+  //  https://linux.die.net/man/3/ldap_initialize
+  // Reference line 68 in LDAPSample exercise moodle (license included in the
+  // project folder)
+  int returnCode = 0;
+  LDAP* ldapHandle;  // ldap.h
+
+  returnCode = ldap_initialize(
+      &ldapHandle, LDAP_URI);  // take hostname and port (LDAP_URI) and
+                               // initiazlize the client handle (ldapHandle) for
+                               // the connection to the LDAP server
+
+  if (returnCode != LDAP_SUCCESS) {
+    fprintf(stderr, "ldap_init failed\n");
+    // no unbind here because ldpaHandle has nothing to unbind yet, it is not
+    // initialized
+    return false;
+  }
+
+  // step 2.2: set ldap version
+  //  https://linux.die.net/man/3/ldap_set_option
+
+  int protocolVersion = LDAP_VERSION3;  // Version 3 most recent version; TLS requires Version 3
+
+  //in ldapHandle set the option LDAP_OPT_PROTOCOL_VERSION to the value of protocolVersion (LDAP_VERSION3)
+  returnCode = ldap_set_option(ldapHandle, LDAP_OPT_PROTOCOL_VERSION,&protocolVersion);  
+
+  if (returnCode != LDAP_OPT_SUCCESS) {
+    std::cerr << "Failed to set LDAP protocol version." << ldap_err2string(returnCode) << std::endl;
+    ldap_unbind_ext_s(
+        ldapHandle, NULL,
+        NULL);  // clode LDAP session and free the connection resources
+    return false;
+  }
+
+  // STEP: 2.3: start connection with TLS
+  //(sorry für den langen Kommentar ...)
+
+  // https://linux.die.net/man/3/ldap_start_tls_s
+  // int ldap_start_tls_s(LDAP *ld,
+  //                      LDAPControl **serverctrls,
+  //                      **clientctrls);
+
+  /*
+  WHY TLS?
+  TLS (Transport Layer Security) is a cryptographic protocol that provides
+  secure communication over a network It is used to encrypt data transmitted
+  between a client and a server, ensuring confidentiality, integrity, and
+  authenticity of the communication. In the context of LDAP (Lightweight
+  Directory Access Protocol), TLS is used to secure the communication between an
+  LDAP client and an LDAP server. It helps protect sensitive information, such
+  as usernames, passwords, and other directory data, from being intercepted or
+  tampered with during transmission. TLS is important for LDAP because it helps
+  prevent eavesdropping, man-in-the-middle attacks, and data breaches.
+  */
+
+  /* LDAP controls (serverctrls and clientctrls) are optional extensions
+  attached to an LDAP operation to request extra behavior or provide additional
+  information. serverctrls are sent to the server; clientctrls are handled
+  client-side. StartTLS typically needs neither, so both are NULL. For example,
+  ldap_search_ext_s() can use a server-side sort control to sort search results
+  before they are returned.
+  */
+
+  /*
+    Establishes the LDAP connection if needed (We didn't open the connection
+    before only initialized), requests StartTLS, and performs the TLS handshake.
+    On success, subsequent LDAP operations on this connection are encrypted.
+    Server identity is verified only if certificate verification is enabled and
+    succeeds. On failure, the function returns an LDAP error.
+  */
+
+  returnCode = ldap_start_tls_s(ldapHandle, nullptr, nullptr);
+  if (returnCode != LDAP_SUCCESS) {
+    std::cerr << "LDAP StartTLS failed: " << ldap_err2string(returnCode)
               << std::endl;
-    if (ldapHandle != nullptr) {
-      ldap_unbind_ext_s(ldapHandle, nullptr, nullptr);
-    }
-    return false;
-  }
-  if (ldapHandle == nullptr) {
-    std::cerr << "LDAP initialization returned no connection handle."
-              << std::endl;
+    ldap_unbind_ext_s(ldapHandle, NULL, NULL);
     return false;
   }
 
-  const auto closeLdapConnection = [ldapHandle]() {
-    ldap_unbind_ext_s(ldapHandle, nullptr, nullptr);
-  };
+  // STEP 3: bind to LDAP server with provided credentials
+  // step 3.1: create the bind DN (distinguished name) for the user
+  const std::string bindUsernameDN =
+      "uid=" + username + ",ou=people," +
+      LDAP_SEARCH_BASE;  // This is the LDAP distinguised name (DN) example:
+  // uid=if24b092,ou=people,dc=technikum-wien,dc=at
 
-  //step 3: set ldap options for protocol version and timeouts
-  int protocolVersion = LDAP_VERSION3;
-  result =
-      ldap_set_option(ldapHandle, LDAP_OPT_PROTOCOL_VERSION, &protocolVersion);
-  if (result != LDAP_OPT_SUCCESS) {
-    std::cerr << "Failed to set LDAP protocol version." << std::endl;
-    closeLdapConnection();
-    return false;
-  }
-
-  //step 4: set ldap options for timeouts
-  const timeval ldapTimeout{5, 0};
-  result = ldap_set_option(ldapHandle, LDAP_OPT_NETWORK_TIMEOUT, &ldapTimeout);
-  if (result != LDAP_OPT_SUCCESS) {
-    std::cerr << "Failed to set LDAP network timeout." << std::endl;
-    closeLdapConnection();
-    return false;
-  }
-  result = ldap_set_option(ldapHandle, LDAP_OPT_TIMEOUT, &ldapTimeout);
-  if (result != LDAP_OPT_SUCCESS) {
-    std::cerr << "Failed to set LDAP operation timeout." << std::endl;
-    closeLdapConnection();
-    return false;
-  }
-
-  //step 5: start TLS
-  result = ldap_start_tls_s(ldapHandle, nullptr, nullptr);
-  if (result != LDAP_SUCCESS) {
-    std::cerr << "LDAP StartTLS failed: " << ldap_err2string(result)
-              << std::endl;
-    closeLdapConnection();
-    return false;
-  }
-
-  //step 6: bind to LDAP server with provided credentials
-  const std::string bindDn =
-      "uid=" + username + ",ou=people," + LDAP_SEARCH_BASE;
+  // step 3.2: create the berval struct for the password
   std::string bindPassword = password;
-  berval credentials{};
+
+  berval credentials{};  // berval is a struct from the OPEN LDAP library (llber
+                         // in makefile)
   credentials.bv_len = bindPassword.size();
   credentials.bv_val = bindPassword.data();
 
-  result = ldap_sasl_bind_s(ldapHandle, bindDn.c_str(), LDAP_SASL_SIMPLE,
-                            &credentials, nullptr, nullptr, nullptr);
-  if (result != LDAP_SUCCESS) {
-    std::cerr << "LDAP bind failed: " << ldap_err2string(result) << std::endl;
+  // step 3.3: perform the bind operation using the bind DN and password
+
+  /*
+  https://linux.die.net/man/3/ldap_sasl_bind_s
+   int ldap_sasl_bind_s(
+            LDAP *ld,
+            const char *dn,
+            const char *mechanism,
+            struct berval *cred,
+            LDAPControl *sctrls[],
+            LDAPControl *cctrls[],
+            struct berval **servercredp);
+
+  This is where the actual authentication happens.
+  The ldap_sasl_bind_s function is used to bind (authenticate) to the LDAP server using the provided credentials.
+  It takes the LDAP handle, the distinguished name (DN) of the user, the authentication mechanism (in this case, simple bind),
+  the credentials (password), and optional server and client controls. 
+  If the bind operation is successful, it returns LDAP_SUCCESS; otherwise, it returns an error code indicating the reason for failure.
+  */
+
+  /*
+  SASL (Simple Authentication and Security Layer)
+  https://linux.die.net/man/3/ldap_sasl_bind_s
+*/
+
+  returnCode = ldap_sasl_bind_s(
+      ldapHandle,
+      bindUsernameDN
+          .c_str(),  // c_str() adds required null terminator '\0' to the DN
+                     // string - uid=if24b092,ou=people,dc=technikum-wien,dc=at\0
+      LDAP_SASL_SIMPLE,  // authentication mechanism (simple bind with username
+                         // and password)
+      &credentials,  // pw
+      nullptr,       // serverctrls
+      nullptr,       // clientctrls
+      nullptr);      // servercredp - not needed for simple bind
+
+  if (returnCode != LDAP_SUCCESS) {
+    std::cerr << "LDAP bind failed: " << ldap_err2string(returnCode)
+              << std::endl;
   }
-  closeLdapConnection();
-  return result == LDAP_SUCCESS;
+  ldap_unbind_ext_s(ldapHandle, NULL, NULL);
+  return returnCode == LDAP_SUCCESS;
 }
 
 void handleClient(int clientSocket, std::string clientIP) {
@@ -424,7 +492,7 @@ void handleClient(int clientSocket, std::string clientIP) {
       }
 
       const bool loginSucceeded = authenticateLdap(username, password);
-      password.clear();  // Clear the password from memory for security reasons
+      password.clear();  // Clear the password for security reasons
 
       if (loginSucceeded) {
         authenticated = true;
@@ -436,7 +504,7 @@ void handleClient(int clientSocket, std::string clientIP) {
         break;
       }
 
-      //Options for authenticated users
+      // Options for authenticated users
     } else if (!authenticated) {
       send_all(clientSocket, "ERR\n");
       break;
