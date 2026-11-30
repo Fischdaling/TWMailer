@@ -20,7 +20,9 @@
 #include <string>
 #include <vector>
 
-#pragma GCC diagnostic ignored \
+//TODO: usernmae und pw vu client eingabe ned vertraua!
+
+//#pragma GCC diagnostic ignored \
     "-Wunused-parameter"  // TODO: Only for development, remove later. This is
                           // to avoid warnings for unused parameters in the
                           // handleClient function.
@@ -31,6 +33,7 @@ namespace {  // namespace for LDAP constants, so they are not visible outside
              // this file
 constexpr char LDAP_URI[] = "ldap://ldap.technikum-wien.at:389";
 constexpr char LDAP_SEARCH_BASE[] = "dc=technikum-wien,dc=at";
+enum class LdapAuthResult { Success, InvalidCredentials, Error }; //We want to block users with too many login attempts, so wrong pw logins have to be counted
 }  // namespace
 
 void print_usage(char* programm_name);
@@ -46,7 +49,8 @@ int delete_message(const std::string& username,
                    const std::string& messageNumber);
 int runServer(int port);
 int createListeningSocket(int port);
-bool authenticateLdap(const std::string& username, const std::string& password);
+LdapAuthResult authenticateLdap(const std::string& username,
+                                const std::string& password);
 void handleClient(int clientSocket, std::string clientIP);
 
 int main(int argc, char* argv[]) {
@@ -311,8 +315,8 @@ int runServer(int port) {
   return EXIT_FAILURE;
 }
 
-bool authenticateLdap(const std::string& username,
-                      const std::string& password) {
+LdapAuthResult authenticateLdap(const std::string& username,
+                                const std::string& password) {
   // https://linux.die.net/man/3/ldap
 
   // Step 1: Validate username and password format -> ccddcddd
@@ -326,7 +330,7 @@ bool authenticateLdap(const std::string& username,
       !isDigit(username[2]) || !isDigit(username[3]) ||
       !isLowercaseLetter(username[4]) || !isDigit(username[5]) ||
       !isDigit(username[6]) || !isDigit(username[7])) {
-    return false;
+    return LdapAuthResult::InvalidCredentials;
   }
 
   // Step 2: setup LDAP connection
@@ -345,7 +349,7 @@ bool authenticateLdap(const std::string& username,
     fprintf(stderr, "ldap_init failed\n");
     // no unbind here because ldpaHandle has nothing to unbind yet, it is not
     // initialized
-    return false;
+    return LdapAuthResult::Error;
   }
 
   // step 2.2: set ldap version
@@ -361,7 +365,7 @@ bool authenticateLdap(const std::string& username,
     ldap_unbind_ext_s(
         ldapHandle, NULL,
         NULL);  // clode LDAP session and free the connection resources
-    return false;
+    return LdapAuthResult::Error;
   }
 
   // STEP: 2.3: start connection with TLS
@@ -406,7 +410,7 @@ bool authenticateLdap(const std::string& username,
     std::cerr << "LDAP StartTLS failed: " << ldap_err2string(returnCode)
               << std::endl;
     ldap_unbind_ext_s(ldapHandle, NULL, NULL);
-    return false;
+    return LdapAuthResult::Error;
   }
 
   // STEP 3: bind to LDAP server with provided credentials
@@ -451,8 +455,7 @@ bool authenticateLdap(const std::string& username,
 
   returnCode = ldap_sasl_bind_s(
       ldapHandle,
-      bindUsernameDN
-          .c_str(),  // c_str() adds required null terminator '\0' to the DN
+      bindUsernameDN.c_str(),  // c_str() adds required null terminator '\0' to the DN
                      // string - uid=if24b092,ou=people,dc=technikum-wien,dc=at\0
       LDAP_SASL_SIMPLE,  // authentication mechanism (simple bind with username
                          // and password)
@@ -461,12 +464,19 @@ bool authenticateLdap(const std::string& username,
       nullptr,       // clientctrls
       nullptr);      // servercredp - not needed for simple bind
 
+  if (returnCode == LDAP_INVALID_CREDENTIALS) {
+    ldap_unbind_ext_s(ldapHandle, NULL, NULL);
+    return LdapAuthResult::InvalidCredentials;
+  }
   if (returnCode != LDAP_SUCCESS) {
     std::cerr << "LDAP bind failed: " << ldap_err2string(returnCode)
               << std::endl;
+    ldap_unbind_ext_s(ldapHandle, NULL, NULL);
+    return LdapAuthResult::Error;
   }
   ldap_unbind_ext_s(ldapHandle, NULL, NULL);
-  return returnCode == LDAP_SUCCESS;
+  return LdapAuthResult::Success; //User is authenticated successfully, return success
+                                    
 }
 
 void handleClient(int clientSocket, std::string clientIP) {
@@ -491,10 +501,10 @@ void handleClient(int clientSocket, std::string clientIP) {
         break;  // client vanished mid-command
       }
 
-      const bool loginSucceeded = authenticateLdap(username, password);
+      const LdapAuthResult loginResult = authenticateLdap(username, password);
       password.clear();  // Clear the password for security reasons
 
-      if (loginSucceeded) {
+      if (loginResult == LdapAuthResult::Success) {
         authenticated = true;
         authenticatedUsername = username;
         if (!send_all(clientSocket, "OK\n")) {
