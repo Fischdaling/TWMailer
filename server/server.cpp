@@ -1,6 +1,8 @@
 #include <arpa/inet.h>
+#include <ldap.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -38,12 +40,13 @@ bool receiveMessage(int clientSocket, std::string& buffer, std::string& body);
 void createFile(std::string& subject, std::string& sender,
                 std::string& receiver, std::string& body);
 std::vector<std::filesystem::path> list_messages(const std::string& username);
-std::string read_message(const std::string& username,
-                         const std::string& messageNumber);
+bool read_message(const std::string& username, const std::string& messageNumber,
+                  std::string& response);
 int delete_message(const std::string& username,
                    const std::string& messageNumber);
 int runServer(int port);
 int createListeningSocket(int port);
+bool authenticateLdap(const std::string& username, const std::string& password);
 void handleClient(int clientSocket, std::string clientIP);
 
 int main(int argc, char* argv[]) {
@@ -208,23 +211,23 @@ std::vector<std::filesystem::path> list_messages(const std::string& username) {
   return files;
 }
 
-std::string read_message(const std::string& username,
-                         const std::string& messageNumber) {
+bool read_message(const std::string& username, const std::string& messageNumber,
+                  std::string& response) {
   std::filesystem::path userDir = std::filesystem::path(spoolDir) / username;
   std::string filepath = userDir.string() + "/" + messageNumber + ".txt";
-  std::string response, line;
+  std::string line;
 
   std::ifstream file(filepath);
   if (!file.is_open()) {
     std::cerr << "Failed to open file: " << filepath << std::endl;
-    return "";
+    return false;
   }
 
   while (std::getline(file, line)) {
     response.append(line).append("\n");
   }
   response.append("\n.\n");
-  return response;
+  return true;
 }
 
 int delete_message(const std::string& username,
@@ -308,28 +311,137 @@ int runServer(int port) {
   return EXIT_FAILURE;
 }
 
+bool authenticateLdap(const std::string& username,
+                      const std::string& password) {
+
+  //Step 1: Validate username and password format -> ccddcddd                   
+  const auto isLowercaseLetter = [](char value) {
+    return value >= 'a' && value <= 'z';
+  };
+  const auto isDigit = [](char value) { return value >= '0' && value <= '9'; };
+
+  if (username.size() != 8 || password.empty() ||
+      !isLowercaseLetter(username[0]) || !isLowercaseLetter(username[1]) ||
+      !isDigit(username[2]) || !isDigit(username[3]) ||
+      !isLowercaseLetter(username[4]) || !isDigit(username[5]) ||
+      !isDigit(username[6]) || !isDigit(username[7])) {
+    return false;
+  }
+
+  //Step 2:
+  LDAP* ldapHandle = nullptr;
+  int result = ldap_initialize(&ldapHandle, LDAP_URI);
+  
+  if (result != LDAP_SUCCESS) {
+    std::cerr << "LDAP initialization failed: " << ldap_err2string(result)
+              << std::endl;
+    if (ldapHandle != nullptr) {
+      ldap_unbind_ext_s(ldapHandle, nullptr, nullptr);
+    }
+    return false;
+  }
+  if (ldapHandle == nullptr) {
+    std::cerr << "LDAP initialization returned no connection handle."
+              << std::endl;
+    return false;
+  }
+
+  const auto closeLdapConnection = [ldapHandle]() {
+    ldap_unbind_ext_s(ldapHandle, nullptr, nullptr);
+  };
+
+  //step 3: set ldap options for protocol version and timeouts
+  int protocolVersion = LDAP_VERSION3;
+  result =
+      ldap_set_option(ldapHandle, LDAP_OPT_PROTOCOL_VERSION, &protocolVersion);
+  if (result != LDAP_OPT_SUCCESS) {
+    std::cerr << "Failed to set LDAP protocol version." << std::endl;
+    closeLdapConnection();
+    return false;
+  }
+
+  //step 4: set ldap options for timeouts
+  const timeval ldapTimeout{5, 0};
+  result = ldap_set_option(ldapHandle, LDAP_OPT_NETWORK_TIMEOUT, &ldapTimeout);
+  if (result != LDAP_OPT_SUCCESS) {
+    std::cerr << "Failed to set LDAP network timeout." << std::endl;
+    closeLdapConnection();
+    return false;
+  }
+  result = ldap_set_option(ldapHandle, LDAP_OPT_TIMEOUT, &ldapTimeout);
+  if (result != LDAP_OPT_SUCCESS) {
+    std::cerr << "Failed to set LDAP operation timeout." << std::endl;
+    closeLdapConnection();
+    return false;
+  }
+
+  //step 5: start TLS
+  result = ldap_start_tls_s(ldapHandle, nullptr, nullptr);
+  if (result != LDAP_SUCCESS) {
+    std::cerr << "LDAP StartTLS failed: " << ldap_err2string(result)
+              << std::endl;
+    closeLdapConnection();
+    return false;
+  }
+
+  //step 6: bind to LDAP server with provided credentials
+  const std::string bindDn =
+      "uid=" + username + ",ou=people," + LDAP_SEARCH_BASE;
+  std::string bindPassword = password;
+  berval credentials{};
+  credentials.bv_len = bindPassword.size();
+  credentials.bv_val = bindPassword.data();
+
+  result = ldap_sasl_bind_s(ldapHandle, bindDn.c_str(), LDAP_SASL_SIMPLE,
+                            &credentials, nullptr, nullptr, nullptr);
+  if (result != LDAP_SUCCESS) {
+    std::cerr << "LDAP bind failed: " << ldap_err2string(result) << std::endl;
+  }
+  closeLdapConnection();
+  return result == LDAP_SUCCESS;
+}
+
 void handleClient(int clientSocket, std::string clientIP) {
-  [[maybe_unused]] bool authenticated = false;
-  [[maybe_unused]] std::string authenticatedUsername;
+  bool authenticated = false;
+  std::string authenticatedUsername;
 
   std::string buffer, requestType;
   while (receive_line(clientSocket, buffer, requestType)) {
+    if (requestType == "QUIT") {
+      break;
+    }
+
     if (requestType == "LOGIN") {
+      if (authenticated) {
+        send_all(clientSocket, "ERR\n");
+        break;
+      }
+
       std::string username, password;
       if (!receive_line(clientSocket, buffer, username) ||
           !receive_line(clientSocket, buffer, password)) {
         break;  // client vanished mid-command
       }
 
-      // LDAP authentication logic here
-      // For demonstration purposes, let's assume authentication is always
-      // successful
-      authenticated = true;
-      authenticatedUsername = username;
-      send_all(clientSocket, "OK\n");
-    }
+      const bool loginSucceeded = authenticateLdap(username, password);
+      password.clear();  // Clear the password from memory for security reasons
 
-    else if (requestType == "SEND") {
+      if (loginSucceeded) {
+        authenticated = true;
+        authenticatedUsername = username;
+        if (!send_all(clientSocket, "OK\n")) {
+          break;
+        }
+      } else if (!send_all(clientSocket, "ERR\n")) {
+        break;
+      }
+
+      //Options for authenticated users
+    } else if (!authenticated) {
+      send_all(clientSocket, "ERR\n");
+      break;
+
+    } else if (requestType == "SEND") {
       std::string receiver, subject, body;
       bool complete = receive_line(clientSocket, buffer, receiver) &&
                       receive_line(clientSocket, buffer, subject) &&
@@ -361,10 +473,18 @@ void handleClient(int clientSocket, std::string clientIP) {
     } else if (requestType == "READ") {
       std::string messageNumber;
 
-      receive_line(clientSocket, buffer, messageNumber);
+      if (!receive_line(clientSocket, buffer, messageNumber)) {
+        break;
+      }
 
-      std::string content = read_message(authenticatedUsername, messageNumber);
-      send_all(clientSocket, "OK\n" + content);
+      std::string content;
+      if (!read_message(authenticatedUsername, messageNumber, content)) {
+        if (!send_all(clientSocket, "ERR\n")) {
+          break;
+        }
+      } else if (!send_all(clientSocket, "OK\n" + content)) {
+        break;
+      }
 
     } else if (requestType == "DEL") {
       std::string messageNumber;
@@ -375,9 +495,6 @@ void handleClient(int clientSocket, std::string clientIP) {
       } else {
         send_all(clientSocket, "ERR\n");
       }
-
-    } else if (requestType == "QUIT") {
-      break;
     }
   }
 
