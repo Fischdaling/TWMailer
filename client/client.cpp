@@ -1,32 +1,41 @@
+#include "client.h"
+
+#include <arpa/inet.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cerrno>
 #include <cstdio>
 #include <exception>
 #include <iostream>
 #include <limits>
-#include <stdlib.h>
 #include <string>
 
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "../client/mypw.h"
 
-#include "client.h"
-
-int main(int argc, char *argv[]) {
+int main(int argc, char* argv[]) {
   if (argc != 3) {
     print_usage(argv[0]);
     return 1;
   }
 
-  const char *ip = argv[1];
+  const char* ip = argv[1];
   int port = atoi(argv[2]);
 
   int socket_fd = connect_to_server(ip, port);
 
-  if (socket_fd == -1)
-    return 1;
+  if (socket_fd == -1) return 1;
   std::cout << "Connected to server!" << std::endl;
 
+  // Login/Authentication
+  std::string username;
+  if (!login_menu(socket_fd, username)) {
+    close(socket_fd);
+    return 0;
+  }
+
+  // Menu for autheticated users
   int choice = 0;
 
   while (choice != 5) {
@@ -53,29 +62,29 @@ int main(int argc, char *argv[]) {
     std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
 
     switch (choice) {
-    case 1:
-      send_message(socket_fd);
-      break;
+      case 1:
+        send_message(socket_fd);
+        break;
 
-    case 2:
-      list_messages(socket_fd);
-      break;
+      case 2:
+        list_messages(socket_fd);
+        break;
 
-    case 3:
-      read_message(socket_fd);
-      break;
+      case 3:
+        read_message(socket_fd);
+        break;
 
-    case 4:
-      delete_message(socket_fd);
-      break;
+      case 4:
+        delete_message(socket_fd);
+        break;
 
-    case 5:
-      quit_connection(socket_fd);
-      break;
+      case 5:
+        quit_connection(socket_fd);
+        break;
 
-    default:
-      std::cout << "Invalid option!" << std::endl;
-      break;
+      default:
+        std::cout << "Invalid option!" << std::endl;
+        break;
     }
   }
 
@@ -83,11 +92,44 @@ int main(int argc, char *argv[]) {
   return 0;
 }
 
-void print_usage(char *programm_name) {
+bool login_menu(int socket_fd, std::string& username) {
+  while (true) {
+    std::cout << "\n--- TW-Mailer ---" << std::endl;
+    std::cout << "1. Login" << std::endl;
+    std::cout << "2. Quit" << std::endl;
+    std::cout << "Choose an option: ";
+
+    int choice = 0;
+    if (!(std::cin >> choice)) {
+      if (std::cin.eof()) {
+        return false;
+      }
+
+      std::cin.clear();
+      std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+      std::cout << "Please enter a valid number!" << std::endl;
+      continue;
+    }
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+
+    if (choice == 1) {
+      if (login(socket_fd, username)) {
+        return true;
+      }
+    } else if (choice == 2) {
+      quit_connection(socket_fd);
+      return false;
+    } else {
+      std::cout << "Invalid option!" << std::endl;
+    }
+  }
+}
+
+void print_usage(char* programm_name) {
   fprintf(stderr, "Usage: %s <ip> <port> \n\n", programm_name);
 }
 
-int connect_to_server(const char *ip, int port) {
+int connect_to_server(const char* ip, int port) {
   int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
 
   if (socket_fd == -1) {
@@ -106,7 +148,7 @@ int connect_to_server(const char *ip, int port) {
     return -1;
   }
 
-  if (connect(socket_fd, (struct sockaddr *)&server_address,
+  if (connect(socket_fd, (struct sockaddr*)&server_address,
               sizeof(server_address)) == -1) {
     perror("Connection failed");
     close(socket_fd);
@@ -115,10 +157,45 @@ int connect_to_server(const char *ip, int port) {
   return socket_fd;
 }
 
+bool login(int socket_fd, std::string& username) {
+  std::string requestedUsername;
+  std::cout << "LDAP username: ";
+  std::getline(std::cin, requestedUsername);
+  std::string password = getpass();  // from mypw.cpp -> Moodle LDAP example
+
+  const std::string request =
+      "LOGIN\n" + requestedUsername + "\n" + password + "\n";
+  password.clear();
+
+  if (!send_all(socket_fd, request)) {
+    std::cerr << "Failed to send LOGIN request." << std::endl;
+    return false;
+  }
+
+  std::string response;
+  if (!receive_line(socket_fd, response)) {
+    std::cerr << "Failed to receive LOGIN response." << std::endl;
+    return false;
+  }
+
+  if (response == "OK") {
+    username = requestedUsername;
+    std::cout << "Login successful as " << username << "." << std::endl;
+    return true;
+  }
+  if (response == "ERR") {
+    std::cerr << "Login failed." << std::endl;
+    return false;
+  }
+
+  std::cerr << "Unexpected LOGIN response from server." << std::endl;
+  return false;
+}
+
 bool send_all(
     int socket_fd,
-    const std::string &data) { // This method helps my send_message method. It
-                               // assures that every Byte is properly sent.
+    const std::string& data) {  // This method helps my send_message method. It
+                                // assures that every Byte is properly sent.
 
   size_t total_sent = 0;
 
@@ -146,7 +223,7 @@ bool send_all(
   return true;
 }
 
-bool receive_line(int socket_fd, std::string &response) {
+bool receive_line(int socket_fd, std::string& response) {
   response.clear();
   char character;
 
@@ -178,13 +255,9 @@ bool receive_line(int socket_fd, std::string &response) {
 }
 
 void send_message(int socket_fd) {
-  std::string sender;
   std::string receiver;
   std::string subject;
   std::string message;
-
-  std::cout << "Sender: ";
-  std::getline(std::cin, sender);
 
   std::cout << "Receiver: ";
   std::getline(std::cin, receiver);
@@ -204,8 +277,8 @@ void send_message(int socket_fd) {
     message += line + "\n";
   }
 
-  std::string request = "SEND\n" + sender + "\n" + receiver + "\n" + subject +
-                        "\n" + message + ".\n";
+  std::string request =
+      "SEND\n" + receiver + "\n" + subject + "\n" + message + ".\n";
 
   if (!send_all(socket_fd, request)) {
     std::cerr << "Failed to send message." << std::endl;
@@ -241,12 +314,7 @@ void quit_connection(int socket_fd) {
 }
 
 void list_messages(int socket_fd) {
-  std::string username;
-
-  std::cout << "Username: ";
-  std::getline(std::cin, username);
-
-  std::string request = "LIST\n" + username + "\n";
+  std::string request = "LIST\n";
 
   if (!send_all(socket_fd, request)) {
     std::cerr << "Failed to send LIST request." << std::endl;
@@ -267,8 +335,8 @@ void list_messages(int socket_fd) {
 
   int message_count;
 
-  try { // assert that we really have a number in our string that willl be
-        // converted with stoi
+  try {  // assert that we really have a number in our string that willl be
+         // converted with stoi
     size_t pos = 0;
     message_count = std::stoi(response, &pos);
 
@@ -276,7 +344,7 @@ void list_messages(int socket_fd) {
       std::cerr << "Invalid message count." << std::endl;
       return;
     }
-  } catch (const std::exception &e) {
+  } catch (const std::exception& e) {
     std::cerr << "Invalid server response: " << e.what() << std::endl;
     return;
   }
@@ -296,16 +364,12 @@ void list_messages(int socket_fd) {
 }
 
 void read_message(int socket_fd) {
-  std::string username;
   std::string message_number;
-
-  std::cout << "Username: ";
-  std::getline(std::cin, username);
 
   std::cout << "Message number: ";
   std::getline(std::cin, message_number);
 
-  std::string request = "READ\n" + username + "\n" + message_number + "\n";
+  std::string request = "READ\n" + message_number + "\n";
 
   if (!send_all(socket_fd, request)) {
     std::cerr << "Failed to send READ request." << std::endl;
@@ -350,16 +414,12 @@ void read_message(int socket_fd) {
 }
 
 void delete_message(int socket_fd) {
-  std::string username;
   std::string message_number;
-
-  std::cout << "Username: ";
-  std::getline(std::cin, username);
 
   std::cout << "Message number: ";
   std::getline(std::cin, message_number);
 
-  std::string request = "DEL\n" + username + "\n" + message_number + "\n";
+  std::string request = "DEL\n" + message_number + "\n";
 
   if (!send_all(socket_fd, request)) {
     std::cerr << "Failed to send DEL request." << std::endl;

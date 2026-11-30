@@ -1,5 +1,10 @@
-#include <charconv>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -9,41 +14,47 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
-#include <netinet/in.h>
 #include <ostream>
 #include <string>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <vector>
-#include <arpa/inet.h>
 
-#pragma GCC diagnostic ignored "-Wunused-parameter" //TODO: Only for development, remove later. This is to avoid warnings for unused parameters in the handleClient function.
+#pragma GCC diagnostic ignored \
+    "-Wunused-parameter"  // TODO: Only for development, remove later. This is
+                          // to avoid warnings for unused parameters in the
+                          // handleClient function.
 
 #define MAX 80
 std::string spoolDir;
+namespace {  // namespace for LDAP constants, so they are not visible outside
+             // this file
+constexpr char LDAP_URI[] = "ldap://ldap.technikum-wien.at:389";
+constexpr char LDAP_SEARCH_BASE[] = "dc=technikum-wien,dc=at";
+}  // namespace
 
-void print_usage(char *programm_name);
-bool send_all(int socket_fd, const std::string &data);
-bool receive_line(int clientSocket, std::string &buffer, std::string &line);
-bool receiveMessage(int clientSocket, std::string &buffer, std::string &body);
-void createFile(std::string &subject, std::string &sender,std::string &receiver, std::string &body);
-std::vector<std::filesystem::path> list_messages(const std::string &username);
-std::string read_message(const std::string &username, const std::string &messageNumber);
-int delete_message(const std::string &username,const std::string &messageNumber);
+void print_usage(char* programm_name);
+bool send_all(int socket_fd, const std::string& data);
+bool receive_line(int clientSocket, std::string& buffer, std::string& line);
+bool receiveMessage(int clientSocket, std::string& buffer, std::string& body);
+void createFile(std::string& subject, std::string& sender,
+                std::string& receiver, std::string& body);
+std::vector<std::filesystem::path> list_messages(const std::string& username);
+std::string read_message(const std::string& username,
+                         const std::string& messageNumber);
+int delete_message(const std::string& username,
+                   const std::string& messageNumber);
 int runServer(int port);
 int createListeningSocket(int port);
 void handleClient(int clientSocket, std::string clientIP);
 
-
-int main(int argc, char *argv[]) {
-  char *programm_name = argv[0];
+int main(int argc, char* argv[]) {
+  char* programm_name = argv[0];
   if (argc != 3) {
     print_usage(programm_name);
     return EXIT_FAILURE;
   }
 
   int port;
-  size_t pos; // position of parsed numbers (shows where parser stopped)
+  size_t pos;  // position of parsed numbers (shows where parser stopped)
   spoolDir = argv[2];
 
   try {
@@ -59,7 +70,7 @@ int main(int argc, char *argv[]) {
       return EXIT_FAILURE;
     }
 
-  } catch (std::exception &e) {
+  } catch (std::exception& e) {
     std::cerr << e.what() << std::endl;
     return EXIT_FAILURE;
   }
@@ -68,7 +79,6 @@ int main(int argc, char *argv[]) {
     std::filesystem::create_directories(spoolDir);
   }
 
-  
   if (runServer(port) != 0) {
     std::cerr << "connection failed qwq" << std::endl;
     return EXIT_FAILURE;
@@ -76,17 +86,17 @@ int main(int argc, char *argv[]) {
     std::cerr << "connection worki yaay" << std::endl;
     return EXIT_SUCCESS;
   }
-} //TODO: fehlt do a catch?
+}  // TODO: fehlt do a catch?
 
-void print_usage(char *programm_name) {
+void print_usage(char* programm_name) {
   fprintf(stderr, "Usage: %s <port>  <mail-spool-directoryname>\n\n",
           programm_name);
 }
 
 bool send_all(
     int socket_fd,
-    const std::string &data) { // This method helps my send_message method. It
-                               // assures that every Byte is properly sent.
+    const std::string& data) {  // This method helps my send_message method. It
+                                // assures that every Byte is properly sent.
 
   size_t total_sent = 0;
 
@@ -114,21 +124,21 @@ bool send_all(
   return true;
 }
 
-bool receive_line(int clientSocket, std::string &buffer, std::string &line) {
+bool receive_line(int clientSocket, std::string& buffer, std::string& line) {
   while (true) {
     size_t pos = buffer.find('\n');
 
-    if (pos != std::string::npos) { // if there isn't a \n in the string, pos
-                                    // gets set to npos
-      line = buffer.substr(0, pos); // copy the line to line
-      buffer.erase(0, pos + 1);     // remove the copied line and the \n
+    if (pos != std::string::npos) {  // if there isn't a \n in the string, pos
+                                     // gets set to npos
+      line = buffer.substr(0, pos);  // copy the line to line
+      buffer.erase(0, pos + 1);      // remove the copied line and the \n
       return true;
     }
 
     char received[1024];
     ssize_t n = recv(clientSocket, received, sizeof(received), 0);
     if (n < 0) {
-      std::cerr << "recv failed" << std::endl; /// if 0 SUCCESS if -1 ERRROORR
+      std::cerr << "recv failed" << std::endl;  /// if 0 SUCCESS if -1 ERRROORR
       return false;
     }
     if (n == 0) {
@@ -138,7 +148,7 @@ bool receive_line(int clientSocket, std::string &buffer, std::string &line) {
   }
 }
 
-bool receiveMessage(int clientSocket, std::string &buffer, std::string &body) {
+bool receiveMessage(int clientSocket, std::string& buffer, std::string& body) {
   std::string line;
   while (receive_line(clientSocket, buffer, line)) {
     if (line == ".") {
@@ -160,19 +170,19 @@ bool receiveMessage(int clientSocket, std::string &buffer, std::string &body) {
       */
 }
 
-void createFile(std::string &subject, std::string &sender,
-                std::string &receiver, std::string &body) {
+void createFile(std::string& subject, std::string& sender,
+                std::string& receiver, std::string& body) {
   std::filesystem::path userDir = std::filesystem::path(spoolDir) / receiver;
 
   if (!std::filesystem::exists(userDir)) {
     std::filesystem::create_directories(userDir);
   }
   int next = 1;
-  for (const auto &entry : std::filesystem::directory_iterator(userDir)) {
+  for (const auto& entry : std::filesystem::directory_iterator(userDir)) {
     try {
       next = std::max(next, std::stoi(entry.path().stem().string()) + 1);
-    } catch (const std::exception &) {
-    } // ignore files that aren't numbers
+    } catch (const std::exception&) {
+    }  // ignore files that aren't numbers
   }
   std::ofstream mail(userDir / (std::to_string(next) + ".txt"));
 
@@ -184,7 +194,7 @@ void createFile(std::string &subject, std::string &sender,
   mail.close();
 }
 
-std::vector<std::filesystem::path> list_messages(const std::string &username) {
+std::vector<std::filesystem::path> list_messages(const std::string& username) {
   std::vector<std::filesystem::path> files;
   std::filesystem::path userDir = std::filesystem::path(spoolDir) / username;
 
@@ -192,14 +202,14 @@ std::vector<std::filesystem::path> list_messages(const std::string &username) {
     return {};
   }
 
-  for (const auto &entry : std::filesystem::directory_iterator(userDir)) {
+  for (const auto& entry : std::filesystem::directory_iterator(userDir)) {
     files.push_back(entry);
   }
   return files;
 }
 
-std::string read_message(const std::string &username,
-                         const std::string &messageNumber) {
+std::string read_message(const std::string& username,
+                         const std::string& messageNumber) {
   std::filesystem::path userDir = std::filesystem::path(spoolDir) / username;
   std::string filepath = userDir.string() + "/" + messageNumber + ".txt";
   std::string response, line;
@@ -217,8 +227,8 @@ std::string read_message(const std::string &username,
   return response;
 }
 
-int delete_message(const std::string &username,
-                   const std::string &messageNumber) {
+int delete_message(const std::string& username,
+                   const std::string& messageNumber) {
   std::filesystem::path userDir = std::filesystem::path(spoolDir) / username;
   std::string filepath = userDir.string() + "/" + messageNumber + ".txt";
 
@@ -233,22 +243,24 @@ int createListeningSocket(int port) {
     return -1;
   }
 
-  sockaddr_in serverAddr{}; // {} initialize it empty
+  sockaddr_in serverAddr{};  // {} initialize it empty
   serverAddr.sin_family = AF_INET;
-  serverAddr.sin_port = htons(port); //big endian, network byte order; htons = Host (byte order) To Network (byte order) Short
+  serverAddr.sin_port =
+      htons(port);  // big endian, network byte order; htons = Host (byte order)
+                    // To Network (byte order) Short
   serverAddr.sin_addr.s_addr = INADDR_ANY;
 
   int opt = 1;
   setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-  if (bind(serverSocket, (sockaddr *)&serverAddr, sizeof(serverAddr)) != 0) {
-    std::cerr << "bind failed" << std::endl; /// if 0 SUCCESS if -1 ERRROORR
+  if (bind(serverSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) != 0) {
+    std::cerr << "bind failed" << std::endl;  /// if 0 SUCCESS if -1 ERRROORR
     close(serverSocket);
     return -1;
   }
 
   if (listen(serverSocket, 5) !=
-      0) { // n ist the number of requests able to queue concurrenttly
+      0) {  // n ist the number of requests able to queue concurrenttly
     std::cerr << "listen failed" << std::endl;
     close(serverSocket);
     return -1;
@@ -263,15 +275,17 @@ int runServer(int port) {
     return EXIT_FAILURE;
   }
 
-  while (true) { // TODO: CTRL+C to stop the server
-    //int clientSocket = accept(serverSocket, nullptr, nullptr); -> nullptr before blocking ip after too many user attempts was required
-    
-    sockaddr_in clientAddr{}; // {} initialize it empty 
+  while (true) {  // TODO: CTRL+C to stop the server
+    // int clientSocket = accept(serverSocket, nullptr, nullptr); -> nullptr
+    // before blocking ip after too many user attempts was required
+
+    sockaddr_in clientAddr{};  // {} initialize it empty
     socklen_t clientAddrLen = sizeof(clientAddr);
 
-    int clientSocket = accept(serverSocket, (sockaddr *)&clientAddr, &clientAddrLen);
+    int clientSocket =
+        accept(serverSocket, (sockaddr*)&clientAddr, &clientAddrLen);
     if (clientSocket < 0) {
-      if (errno == EINTR) { //TODO: nomml nochluaga
+      if (errno == EINTR) {  // TODO: nomml nochluaga
         continue;
       }
 
@@ -279,15 +293,14 @@ int runServer(int port) {
       break;
     }
 
-char ipBuffer[INET_ADDRSTRLEN];
-if (inet_ntop(AF_INET, &clientAddr.sin_addr,
-              ipBuffer, sizeof(ipBuffer)) == nullptr) {
-    perror("inet_ntop");
-    close(clientSocket);
-    continue;
-}
+    char ipBuffer[INET_ADDRSTRLEN];
+    if (inet_ntop(AF_INET, &clientAddr.sin_addr, ipBuffer, sizeof(ipBuffer)) ==
+        nullptr) {
+      perror("inet_ntop");
+      close(clientSocket);
+      continue;
+    }
 
-    
     handleClient(clientSocket, std::string(ipBuffer));
   }
 
@@ -295,35 +308,47 @@ if (inet_ntop(AF_INET, &clientAddr.sin_addr,
   return EXIT_FAILURE;
 }
 
-
 void handleClient(int clientSocket, std::string clientIP) {
-      // Handle client requests
+  [[maybe_unused]] bool authenticated = false;
+  [[maybe_unused]] std::string authenticatedUsername;
+
   std::string buffer, requestType;
   while (receive_line(clientSocket, buffer, requestType)) {
-    if (requestType == "SEND") {
-      std::string sender, receiver, subject, body;
-      bool complete = receive_line(clientSocket, buffer, sender) &&
-                      receive_line(clientSocket, buffer, receiver) &&
+    if (requestType == "LOGIN") {
+      std::string username, password;
+      if (!receive_line(clientSocket, buffer, username) ||
+          !receive_line(clientSocket, buffer, password)) {
+        break;  // client vanished mid-command
+      }
+
+      // LDAP authentication logic here
+      // For demonstration purposes, let's assume authentication is always
+      // successful
+      authenticated = true;
+      authenticatedUsername = username;
+      send_all(clientSocket, "OK\n");
+    }
+
+    else if (requestType == "SEND") {
+      std::string receiver, subject, body;
+      bool complete = receive_line(clientSocket, buffer, receiver) &&
                       receive_line(clientSocket, buffer, subject) &&
                       receiveMessage(clientSocket, buffer, body);
-      if (!complete)
-        break; // client vanished mid-command
+      if (!complete) break;  // client vanished mid-command
 
       if (subject.size() > MAX) {
         send_all(clientSocket, "ERR\n");
       } else {
-        createFile(subject, sender, receiver, body);
+        createFile(subject, authenticatedUsername, receiver, body);
         // save it, then OK or ERR depending on whether saving worked
         send_all(clientSocket, "OK\n");
       }
     } else if (requestType == "LIST") {
-      std::string username;
-      if (!receive_line(clientSocket, buffer, username))
-        break;
-
-      std::vector<std::filesystem::path> files = list_messages(username);
+      std::vector<std::filesystem::path> files =
+          list_messages(authenticatedUsername);
       std::string response = std::to_string(files.size()) + "\n";
-      for (const auto &file : files) {
+
+      for (const auto& file : files) {
         std::ifstream mail(file);
         std::string sender, receiver, subject;
         std::getline(mail, sender);
@@ -334,19 +359,18 @@ void handleClient(int clientSocket, std::string clientIP) {
       send_all(clientSocket, response);
 
     } else if (requestType == "READ") {
-      std::string username, messageNumber;
-      receive_line(clientSocket, buffer, username);
+      std::string messageNumber;
+
       receive_line(clientSocket, buffer, messageNumber);
 
-      std::string content = read_message(username, messageNumber);
+      std::string content = read_message(authenticatedUsername, messageNumber);
       send_all(clientSocket, "OK\n" + content);
 
     } else if (requestType == "DEL") {
-      std::string username, messageNumber;
-      receive_line(clientSocket, buffer, username);
+      std::string messageNumber;
       receive_line(clientSocket, buffer, messageNumber);
 
-      if (delete_message(username, messageNumber) == 0) {
+      if (delete_message(authenticatedUsername, messageNumber) == 0) {
         send_all(clientSocket, "OK\n");
       } else {
         send_all(clientSocket, "ERR\n");
@@ -358,8 +382,4 @@ void handleClient(int clientSocket, std::string clientIP) {
   }
 
   close(clientSocket);
-
 }
-
-
-
