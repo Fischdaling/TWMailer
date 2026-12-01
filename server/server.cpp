@@ -16,24 +16,31 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <ostream>
 #include <string>
 #include <vector>
 
-//TODO: usernmae und pw vu client eingabe ned vertraua!
+// TODO: usernmae und pw vu client eingabe ned vertraua!
 
-//#pragma GCC diagnostic ignored \
+#pragma GCC diagnostic ignored \
     "-Wunused-parameter"  // TODO: Only for development, remove later. This is
                           // to avoid warnings for unused parameters in the
                           // handleClient function.
 
 #define MAX 80
 std::string spoolDir;
-namespace {  // namespace for LDAP constants, so they are not visible outside
-             // this file
-constexpr char LDAP_URI[] = "ldap://ldap.technikum-wien.at:389";
-constexpr char LDAP_SEARCH_BASE[] = "dc=technikum-wien,dc=at";
-enum class LdapAuthResult { Success, InvalidCredentials, Error }; //We want to block users with too many login attempts, so wrong pw logins have to be counted
+std::string blockedIPsFile;
+
+namespace {  // namespace for LDAP constants, so they are not visible outside this file
+  constexpr char LDAP_URI[] = "ldap://ldap.technikum-wien.at:389";
+  constexpr char LDAP_SEARCH_BASE[] = "dc=technikum-wien,dc=at";
+  enum class LdapAuthResult {
+    Success,
+    InvalidCredentials,
+    Error
+  };  // We want to block users with too many login attempts, so wrong pw logins
+      // have to be counted
 }  // namespace
 
 void print_usage(char* programm_name);
@@ -51,7 +58,11 @@ int runServer(int port);
 int createListeningSocket(int port);
 LdapAuthResult authenticateLdap(const std::string& username,
                                 const std::string& password);
-void handleClient(int clientSocket, std::string clientIP);
+void handleClient(int clientSocket, std::string clientIP,
+                  std::map<std::string, int>& counterFailedLoginAttempts);
+bool addIPBlocker(const std::string& clientIP);
+
+
 
 int main(int argc, char* argv[]) {
   char* programm_name = argv[0];
@@ -63,6 +74,7 @@ int main(int argc, char* argv[]) {
   int port;
   size_t pos;  // position of parsed numbers (shows where parser stopped)
   spoolDir = argv[2];
+  blockedIPsFile = "blocked_ips.txt";
 
   try {
     port = std::stoi(argv[1], &pos);
@@ -84,6 +96,16 @@ int main(int argc, char* argv[]) {
 
   if (!std::filesystem::exists(spoolDir)) {
     std::filesystem::create_directories(spoolDir);
+  }
+
+  if (!std::filesystem::exists(blockedIPsFile) ||
+      !std::filesystem::is_regular_file(blockedIPsFile)) {
+    std::cout << "File does not exist yet" << std::endl;
+    std::ofstream file(blockedIPsFile);
+    if (!file) {
+      std::cerr << "Could not create blocked IP file\n";
+      return EXIT_FAILURE;
+    }
   }
 
   if (runServer(port) != 0) {
@@ -282,6 +304,10 @@ int runServer(int port) {
     return EXIT_FAILURE;
   }
 
+  // https://en.cppreference.com/cpp/container/map
+  std::map<std::string, int>
+      counterFailedLoginAttempts;  // Track failed login attempts per IP
+
   while (true) {  // TODO: CTRL+C to stop the server
     // int clientSocket = accept(serverSocket, nullptr, nullptr); -> nullptr
     // before blocking ip after too many user attempts was required
@@ -300,6 +326,7 @@ int runServer(int port) {
       break;
     }
 
+    // TODO - des biz  meh checka
     char ipBuffer[INET_ADDRSTRLEN];
     if (inet_ntop(AF_INET, &clientAddr.sin_addr, ipBuffer, sizeof(ipBuffer)) ==
         nullptr) {
@@ -308,9 +335,12 @@ int runServer(int port) {
       continue;
     }
 
-    handleClient(clientSocket, std::string(ipBuffer));
+    handleClient(clientSocket, std::string(ipBuffer),
+                 counterFailedLoginAttempts);
   }
 
+  // TODO: THREADS: make sure runServer doesn't return until all client threads
+  // are handled and closed (serverSocket and map!)
   close(serverSocket);
   return EXIT_FAILURE;
 }
@@ -355,16 +385,20 @@ LdapAuthResult authenticateLdap(const std::string& username,
   // step 2.2: set ldap version
   //  https://linux.die.net/man/3/ldap_set_option
 
-  int protocolVersion = LDAP_VERSION3;  // Version 3 most recent version; TLS requires Version 3
+  int protocolVersion =
+      LDAP_VERSION3;  // Version 3 most recent version; TLS requires Version 3
 
-  //in ldapHandle set the option LDAP_OPT_PROTOCOL_VERSION to the value of protocolVersion (LDAP_VERSION3)
-  returnCode = ldap_set_option(ldapHandle, LDAP_OPT_PROTOCOL_VERSION,&protocolVersion);  
+  // in ldapHandle set the option LDAP_OPT_PROTOCOL_VERSION to the value of
+  // protocolVersion (LDAP_VERSION3)
+  returnCode =
+      ldap_set_option(ldapHandle, LDAP_OPT_PROTOCOL_VERSION, &protocolVersion);
 
   if (returnCode != LDAP_OPT_SUCCESS) {
-    std::cerr << "Failed to set LDAP protocol version." << ldap_err2string(returnCode) << std::endl;
+    std::cerr << "Failed to set LDAP protocol version."
+              << ldap_err2string(returnCode) << std::endl;
     ldap_unbind_ext_s(
         ldapHandle, NULL,
-        NULL);  // clode LDAP session and free the connection resources
+        NULL);  // close LDAP session and free the connection resources
     return LdapAuthResult::Error;
   }
 
@@ -403,6 +437,8 @@ LdapAuthResult authenticateLdap(const std::string& username,
     On success, subsequent LDAP operations on this connection are encrypted.
     Server identity is verified only if certificate verification is enabled and
     succeeds. On failure, the function returns an LDAP error.
+
+    TODO: server certificate kommentar
   */
 
   returnCode = ldap_start_tls_s(ldapHandle, nullptr, nullptr);
@@ -442,10 +478,12 @@ LdapAuthResult authenticateLdap(const std::string& username,
             struct berval **servercredp);
 
   This is where the actual authentication happens.
-  The ldap_sasl_bind_s function is used to bind (authenticate) to the LDAP server using the provided credentials.
-  It takes the LDAP handle, the distinguished name (DN) of the user, the authentication mechanism (in this case, simple bind),
-  the credentials (password), and optional server and client controls. 
-  If the bind operation is successful, it returns LDAP_SUCCESS; otherwise, it returns an error code indicating the reason for failure.
+  The ldap_sasl_bind_s function is used to bind (authenticate) to the LDAP
+  server using the provided credentials. It takes the LDAP handle, the
+  distinguished name (DN) of the user, the authentication mechanism (in this
+  case, simple bind), the credentials (password), and optional server and client
+  controls. If the bind operation is successful, it returns LDAP_SUCCESS;
+  otherwise, it returns an error code indicating the reason for failure.
   */
 
   /*
@@ -455,14 +493,16 @@ LdapAuthResult authenticateLdap(const std::string& username,
 
   returnCode = ldap_sasl_bind_s(
       ldapHandle,
-      bindUsernameDN.c_str(),  // c_str() adds required null terminator '\0' to the DN
-                     // string - uid=if24b092,ou=people,dc=technikum-wien,dc=at\0
+      bindUsernameDN
+          .c_str(),      // c_str() adds required null terminator '\0' to the DN
+                         // string -
+                         // uid=if24b092,ou=people,dc=technikum-wien,dc=at\0
       LDAP_SASL_SIMPLE,  // authentication mechanism (simple bind with username
                          // and password)
-      &credentials,  // pw
-      nullptr,       // serverctrls
-      nullptr,       // clientctrls
-      nullptr);      // servercredp - not needed for simple bind
+      &credentials,      // pw
+      nullptr,           // serverctrls
+      nullptr,           // clientctrls
+      nullptr);          // servercredp - not needed for simple bind
 
   if (returnCode == LDAP_INVALID_CREDENTIALS) {
     ldap_unbind_ext_s(ldapHandle, NULL, NULL);
@@ -475,11 +515,12 @@ LdapAuthResult authenticateLdap(const std::string& username,
     return LdapAuthResult::Error;
   }
   ldap_unbind_ext_s(ldapHandle, NULL, NULL);
-  return LdapAuthResult::Success; //User is authenticated successfully, return success
-                                    
+  return LdapAuthResult::Success;  // User is authenticated successfully, return
+                                   // success
 }
 
-void handleClient(int clientSocket, std::string clientIP) {
+void handleClient(int clientSocket, std::string clientIP,
+                  std::map<std::string, int>& counterFailedLoginAttempts) {
   bool authenticated = false;
   std::string authenticatedUsername;
 
@@ -488,6 +529,8 @@ void handleClient(int clientSocket, std::string clientIP) {
     if (requestType == "QUIT") {
       break;
     }
+
+    ////// LOGIN /////////
 
     if (requestType == "LOGIN") {
       if (authenticated) {
@@ -501,25 +544,70 @@ void handleClient(int clientSocket, std::string clientIP) {
         break;  // client vanished mid-command
       }
 
+    
+
+      //TODO: BLOCK: check if IP is blocked 
+//Todo: Where is the blockedIPsFile cleanup? Here?
+
+
       const LdapAuthResult loginResult = authenticateLdap(username, password);
       password.clear();  // Clear the password for security reasons
 
       if (loginResult == LdapAuthResult::Success) {
         authenticated = true;
         authenticatedUsername = username;
+
+        counterFailedLoginAttempts.erase(
+            clientIP);  // delete IP from counterFailedLoginAttempts map; erase
+                        // can handle non-existing keys
+
         if (!send_all(clientSocket, "OK\n")) {
           break;
         }
-      } else if (!send_all(clientSocket, "ERR\n")) {
-        break;
+      } else {
+        if (loginResult == LdapAuthResult::InvalidCredentials) {
+          std::cout << "Invalid Credentials" << std::endl;
+
+          // counterFailedLoginAttempts[clientIP] replaces the way to big
+          // for-loop from before map[clientIP] returns the value (int counter)
+          // of that key(string clientIP); if the IP is not yet in the map it
+          // conveniently inserts it with the key value (count) set at 0; since
+          // failedAttempts is a reference to the value in the map;
+          // ++failedAttempts increases the number of failed login attempts in
+          // the map
+          int& failedAttempts = counterFailedLoginAttempts[clientIP];
+          ++failedAttempts;
+
+          if (failedAttempts >= 3) {
+            // block IP for 1 minute -> add to file
+            if (!addIPBlocker(clientIP)) {
+              if (!send_all(clientSocket, "ERR\n")) {
+                break;
+              }
+            }
+            counterFailedLoginAttempts.erase(clientIP);  // fresh start
+          }
+        }
+
+        if (!send_all(clientSocket, "ERR\n")) {
+          break;
+        }
       }
 
-      // Options for authenticated users
-    } else if (!authenticated) {
-      send_all(clientSocket, "ERR\n");
-      break;
+      continue;
+    }
 
-    } else if (requestType == "SEND") {
+    ///////////// LOGIN ENDE //////////////
+
+    // Options for authenticated users
+    if (!authenticated) {
+      if (!send_all(clientSocket, "ERR\n")) {
+        break;
+      }
+      break;
+    }
+
+    if (requestType == "SEND") {
       std::string receiver, subject, body;
       bool complete = receive_line(clientSocket, buffer, receiver) &&
                       receive_line(clientSocket, buffer, subject) &&
@@ -547,7 +635,6 @@ void handleClient(int clientSocket, std::string clientIP) {
         response += subject + "\n";
       }
       send_all(clientSocket, response);
-
     } else if (requestType == "READ") {
       std::string messageNumber;
 
@@ -563,7 +650,6 @@ void handleClient(int clientSocket, std::string clientIP) {
       } else if (!send_all(clientSocket, "OK\n" + content)) {
         break;
       }
-
     } else if (requestType == "DEL") {
       std::string messageNumber;
       receive_line(clientSocket, buffer, messageNumber);
@@ -575,6 +661,26 @@ void handleClient(int clientSocket, std::string clientIP) {
       }
     }
   }
-
   close(clientSocket);
+}
+
+bool addIPBlocker(const std::string& clientIP) {
+  // https://en.cppreference.com/cpp/io/basic_ofstream
+  std::ofstream blockedIPFile(
+      blockedIPsFile,
+      std::ios::app);  // append an entry; otherwise the existing file would be
+                       // overwritten -> this way it starts adding at the end of
+                       // the file
+  if (!blockedIPFile) {
+    return false;
+  }
+
+  // https://en.cppreference.com/cpp/chrono/system_clock/now
+  auto unlockTime = std::chrono::system_clock::now() + std::chrono::minutes(1);
+  std::time_t unlockTimestamp =
+      std::chrono::system_clock::to_time_t(unlockTime);
+
+  blockedIPFile << clientIP << ";" << unlockTimestamp << "\n";
+
+  return true;  // destructor closes the file automatically
 }
