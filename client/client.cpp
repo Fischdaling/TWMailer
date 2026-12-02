@@ -113,8 +113,16 @@ bool login_menu(int socket_fd, std::string& username) {
     std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
 
     if (choice == 1) {
-      if (login(socket_fd, username)) {
+      const LoginResult result = login(socket_fd, username);
+      if (result == LoginResult::Success) {
         return true;
+      }
+      if (result == LoginResult::ConnectionError) {
+        return false;
+      }
+
+      if (result == LoginResult::InvalidCredentials) {
+        std::cout << "Invalid credentials. Please try again." << std::endl;
       }
     } else if (choice == 2) {
       quit_connection(socket_fd);
@@ -157,7 +165,7 @@ int connect_to_server(const char* ip, int port) {
   return socket_fd;
 }
 
-bool login(int socket_fd, std::string& username) {
+LoginResult login(int socket_fd, std::string& username) {
   std::string requestedUsername;
   std::cout << "LDAP username: ";
   std::getline(std::cin, requestedUsername);
@@ -169,27 +177,26 @@ bool login(int socket_fd, std::string& username) {
 
   if (!send_all(socket_fd, request)) {
     std::cerr << "Failed to send LOGIN request." << std::endl;
-    return false;
+    return LoginResult::ConnectionError;
   }
 
   std::string response;
   if (!receive_line(socket_fd, response)) {
-    std::cerr << "Failed to receive LOGIN response." << std::endl;
-    return false;
+    return LoginResult::ConnectionError;
   }
 
   if (response == "OK") {
     username = requestedUsername;
     std::cout << "Login successful as " << username << "." << std::endl;
-    return true;
+    return LoginResult::Success;
   }
   if (response == "ERR") {
-    std::cerr << "Login failed." << std::endl;
-    return false;
+
+    return LoginResult::InvalidCredentials;
   }
 
   std::cerr << "Unexpected LOGIN response from server." << std::endl;
-  return false;
+  return LoginResult::ConnectionError;
 }
 
 bool send_all(
@@ -239,7 +246,7 @@ bool receive_line(int socket_fd, std::string& response) {
     }
 
     if (bytes_received == 0) {
-      std::cerr << "Server closed the connection." << std::endl;
+      std::cout << "Server closed the connection." << std::endl;
       return false;
     }
 
