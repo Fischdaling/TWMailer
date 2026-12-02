@@ -6,9 +6,15 @@
 // establish connection with server
 int connect_to_server(const char *ip, int port);
 
+enum class LoginResult {
+  Success,
+  InvalidCredentials,
+  ConnectionError
+};
+
 // client-functions
 bool login_menu(int socket_fd, std::string &username);
-bool login(int socket_fd, std::string &username);
+LoginResult login(int socket_fd, std::string &username);
 void send_message(int socket_fd);
 bool send_all(int socket_fd, const std::string &data);
 bool receive_line(int socket_fd, std::string &response);
