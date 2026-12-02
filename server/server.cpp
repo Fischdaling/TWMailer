@@ -20,6 +20,9 @@
 #include <ostream>
 #include <string>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <chrono>
 
 // TODO: usernmae und pw vu client eingabe ned vertraua!
 
@@ -31,6 +34,9 @@
 #define MAX 80
 std::string spoolDir;
 std::string blockedIPsFile;
+std::mutex addIPBlockerMtx;
+std::mutex loginMtx;
+std::mutex spoolMtx;
 
 namespace {  // namespace for LDAP constants, so they are not visible outside
              // this file
@@ -64,6 +70,8 @@ void handleClient(int clientSocket, std::string clientIP,
 bool addIPBlocker(const std::string& clientIP);
 
 bool isIPAllowed(const std::string& clientIP) {
+    std::lock_guard<std::mutex> lock(addIPBlockerMtx);
+
   // https://www.geeksforgeeks.org/cpp/read-a-file-line-by-line-in-cpp/
   // https://www.geeksforgeeks.org/cpp/cpp-string-functions/
 
@@ -353,8 +361,7 @@ int runServer(int port) {
   }
 
   // https://en.cppreference.com/cpp/container/map
-  std::map<std::string, int>
-      counterFailedLoginAttempts;  // Track failed login attempts per IP
+  std::map<std::string, int> counterFailedLoginAttempts;  // Track failed login attempts per IP
 
   while (true) {  // TODO: CTRL+C to stop the server
     // int clientSocket = accept(serverSocket, nullptr, nullptr); -> nullptr
@@ -400,8 +407,10 @@ int runServer(int port) {
       continue;
     }else{
       std::cout << "Debug: IP " << clientIPText << " is allowed" << std::endl;      
-      handleClient(clientSocket, std::string(clientIPText),
-      counterFailedLoginAttempts);
+
+      std::thread t(handleClient, clientSocket, std::string(clientIPText), std::ref(counterFailedLoginAttempts));
+
+      t.detach();
     }
   }
 
@@ -585,8 +594,7 @@ LdapAuthResult authenticateLdap(const std::string& username,
                                    // success
 }
 
-void handleClient(int clientSocket, std::string clientIP,
-                  std::map<std::string, int>& counterFailedLoginAttempts) {
+void handleClient(int clientSocket, std::string clientIP, std::map<std::string, int>& counterFailedLoginAttempts) {
   bool authenticated = false;
   std::string authenticatedUsername;
 
@@ -599,6 +607,7 @@ void handleClient(int clientSocket, std::string clientIP,
     ////// LOGIN /////////
 
     if (requestType == "LOGIN") {
+      
       if (authenticated) {//user already logged in -> don't allow another login
         send_all(clientSocket, "ERR\n");
         break;
@@ -615,6 +624,8 @@ void handleClient(int clientSocket, std::string clientIP,
 
       const LdapAuthResult loginResult = authenticateLdap(username, password);
       password.clear();  // Clear the password for security reasons
+
+      std::lock_guard<std::mutex> lock(loginMtx);
 
       if (loginResult == LdapAuthResult::Success) {
         authenticated = true;
@@ -672,6 +683,7 @@ void handleClient(int clientSocket, std::string clientIP,
     }
 
     if (requestType == "SEND") {
+      std::lock_guard<std::mutex> lock(spoolMtx);
       std::string receiver, subject, body;
       bool complete = receive_line(clientSocket, buffer, receiver) &&
                       receive_line(clientSocket, buffer, subject) &&
@@ -686,6 +698,7 @@ void handleClient(int clientSocket, std::string clientIP,
         send_all(clientSocket, "OK\n");
       }
     } else if (requestType == "LIST") {
+      std::lock_guard<std::mutex> lock(spoolMtx);
       std::vector<std::filesystem::path> files =
           list_messages(authenticatedUsername);
       std::string response = std::to_string(files.size()) + "\n";
@@ -700,6 +713,7 @@ void handleClient(int clientSocket, std::string clientIP,
       }
       send_all(clientSocket, response);
     } else if (requestType == "READ") {
+      std::lock_guard<std::mutex> lock(spoolMtx);
       std::string messageNumber;
 
       if (!receive_line(clientSocket, buffer, messageNumber)) {
@@ -715,6 +729,7 @@ void handleClient(int clientSocket, std::string clientIP,
         break;
       }
     } else if (requestType == "DEL") {
+      std::lock_guard<std::mutex> lock(spoolMtx);
       std::string messageNumber;
       receive_line(clientSocket, buffer, messageNumber);
 
@@ -729,6 +744,8 @@ void handleClient(int clientSocket, std::string clientIP,
 }
 
 bool addIPBlocker(const std::string& clientIP) {
+  std::lock_guard<std::mutex> lock(addIPBlockerMtx);
+  
   // https://en.cppreference.com/cpp/io/basic_ofstream
   std::ofstream blockedIPFile(
       blockedIPsFile,
