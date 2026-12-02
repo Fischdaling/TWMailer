@@ -23,24 +23,25 @@
 
 // TODO: usernmae und pw vu client eingabe ned vertraua!
 
-#pragma GCC diagnostic ignored \
-    "-Wunused-parameter"  // TODO: Only for development, remove later. This is
-                          // to avoid warnings for unused parameters in the
-                          // handleClient function.
+// #pragma GCC diagnostic ignored"-Wunused-parameter"  // TODO: Only for
+// development, remove later. This is
+//  to avoid warnings for unused parameters in the
+//  handleClient function.
 
 #define MAX 80
 std::string spoolDir;
 std::string blockedIPsFile;
 
-namespace {  // namespace for LDAP constants, so they are not visible outside this file
-  constexpr char LDAP_URI[] = "ldap://ldap.technikum-wien.at:389";
-  constexpr char LDAP_SEARCH_BASE[] = "dc=technikum-wien,dc=at";
-  enum class LdapAuthResult {
-    Success,
-    InvalidCredentials,
-    Error
-  };  // We want to block users with too many login attempts, so wrong pw logins
-      // have to be counted
+namespace {  // namespace for LDAP constants, so they are not visible outside
+             // this file
+constexpr char LDAP_URI[] = "ldap://ldap.technikum-wien.at:389";
+constexpr char LDAP_SEARCH_BASE[] = "dc=technikum-wien,dc=at";
+enum class LdapAuthResult {
+  Success,
+  InvalidCredentials,
+  Error
+};  // We want to block users with too many login attempts, so wrong pw logins
+    // have to be counted
 }  // namespace
 
 void print_usage(char* programm_name);
@@ -62,7 +63,54 @@ void handleClient(int clientSocket, std::string clientIP,
                   std::map<std::string, int>& counterFailedLoginAttempts);
 bool addIPBlocker(const std::string& clientIP);
 
+bool isIPAllowed(const std::string& clientIP) {
+  // https://www.geeksforgeeks.org/cpp/read-a-file-line-by-line-in-cpp/
+  // https://www.geeksforgeeks.org/cpp/cpp-string-functions/
 
+  // TODO: Thread Schutz für blockedIPsFile
+  std::ifstream blockedIPFile(blockedIPsFile);
+  if (!blockedIPFile) {
+    std::cerr << "Failed to open blocked IP file" << std::endl;
+    return false;
+  }
+
+  // Time NOW
+  auto timeNow = std::chrono::system_clock::now();
+  std::time_t timeNowTimestamp = std::chrono::system_clock::to_time_t(timeNow);
+  
+  //Go through the file
+  std::string line;
+  std::string blockedIP;
+  std::string unlockTimeText;
+  std::time_t unlockTimestamp;
+  while (std::getline(blockedIPFile, line)) {
+    blockedIP = line.substr(0, line.find(';'));
+    
+    if (blockedIP == clientIP) {     
+      
+      unlockTimeText = line.substr(line.find(';') + 1);
+      
+      auto [ptr, errorCode] = std::from_chars(unlockTimeText.data(), unlockTimeText.data() + unlockTimeText.size(), unlockTimestamp);
+
+      if (errorCode == std::errc()){
+         std::cout << "DEBUG: Parsed unlock timestamp: " << unlockTimestamp << std::endl;
+      } else {
+        std::cerr << "Failed to parse unlock timestamp for IP " << clientIP << std::endl;
+        return false;  // treat as blocked if parsing fails
+      }
+       
+      
+      if (timeNowTimestamp < unlockTimestamp) { 
+        std::cout << "DEBUG: IP " << clientIP << " is blocked" << std::endl;      
+        return false;  // IP is blocked
+      }
+    }
+
+    
+  }
+  
+  return true;  // IP is allowed (not blocked)
+}
 
 int main(int argc, char* argv[]) {
   char* programm_name = argv[0];
@@ -312,31 +360,49 @@ int runServer(int port) {
     // int clientSocket = accept(serverSocket, nullptr, nullptr); -> nullptr
     // before blocking ip after too many user attempts was required
 
-    sockaddr_in clientAddr{};  // {} initialize it empty
+    // sockaddr_in is a IP4 specific struct to store the client address
+    // information
+    sockaddr_in clientAddr{};
     socklen_t clientAddrLen = sizeof(clientAddr);
 
+    // accept expects a generic sockaddr pointer -> cast sockaddr_in to sockaddr
+    // with (sockaddr*)&clientAddr the incoming connection will be stored in our
+    // struct clientAddr; clientSocket is the file descriptor for the accepted
+    // connection
+    // https:beej.us/guide/bgnet/html/split/system-calls-or-bust.html#acceptthank-you-for-calling-port-3490.
     int clientSocket =
         accept(serverSocket, (sockaddr*)&clientAddr, &clientAddrLen);
-    if (clientSocket < 0) {
+
+    if (clientSocket < 0) {  //-1 means error
       if (errno == EINTR) {  // TODO: nomml nochluaga
         continue;
       }
 
       perror("accept");
-      break;
+      break;  // except for EINTR, all accept errors are treated as fatal ->
+              // close server socket and EXIT_FAILURE
     }
 
-    // TODO - des biz  meh checka
-    char ipBuffer[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &clientAddr.sin_addr, ipBuffer, sizeof(ipBuffer)) ==
-        nullptr) {
+    // Convert clientIP from binary format to string
+    // https://stackoverflow.com/questions/5328070/how-to-convert-string-to-ip-address-and-vice-versa
+    // https://man7.org/linux/man-pages/man3/inet_ntop.3.html
+    char clientIPText[INET_ADDRSTRLEN];
+    if (inet_ntop(AF_INET, &clientAddr.sin_addr, clientIPText,
+                  sizeof(clientIPText)) == nullptr) {
       perror("inet_ntop");
       close(clientSocket);
       continue;
     }
 
-    handleClient(clientSocket, std::string(ipBuffer),
-                 counterFailedLoginAttempts);
+    // CHECK IF IP IS BLOCKED
+    if (!isIPAllowed(std::string(clientIPText))) {
+      close(clientSocket);
+      continue;
+    }else{
+      std::cout << "Debug: IP " << clientIPText << " is allowed" << std::endl;      
+      handleClient(clientSocket, std::string(clientIPText),
+      counterFailedLoginAttempts);
+    }
   }
 
   // TODO: THREADS: make sure runServer doesn't return until all client threads
@@ -533,7 +599,7 @@ void handleClient(int clientSocket, std::string clientIP,
     ////// LOGIN /////////
 
     if (requestType == "LOGIN") {
-      if (authenticated) {
+      if (authenticated) {//user already logged in -> don't allow another login
         send_all(clientSocket, "ERR\n");
         break;
       }
@@ -544,11 +610,8 @@ void handleClient(int clientSocket, std::string clientIP,
         break;  // client vanished mid-command
       }
 
-    
-
-      //TODO: BLOCK: check if IP is blocked 
-//Todo: Where is the blockedIPsFile cleanup? Here?
-
+      // TODO: BLOCK: check if IP is blocked
+      // Todo: Where is the blockedIPsFile cleanup? Here?
 
       const LdapAuthResult loginResult = authenticateLdap(username, password);
       password.clear();  // Clear the password for security reasons
@@ -557,8 +620,7 @@ void handleClient(int clientSocket, std::string clientIP,
         authenticated = true;
         authenticatedUsername = username;
 
-        counterFailedLoginAttempts.erase(
-            clientIP);  // delete IP from counterFailedLoginAttempts map; erase
+        counterFailedLoginAttempts.erase(clientIP);  // delete IP from counterFailedLoginAttempts map; erase
                         // can handle non-existing keys
 
         if (!send_all(clientSocket, "OK\n")) {
@@ -581,11 +643,13 @@ void handleClient(int clientSocket, std::string clientIP,
           if (failedAttempts >= 3) {
             // block IP for 1 minute -> add to file
             if (!addIPBlocker(clientIP)) {
-              if (!send_all(clientSocket, "ERR\n")) {
-                break;
-              }
+              std::cerr << "Failed to add IP " << clientIP
+                        << " to blocked IPs file" << std::endl;
+              break;  // Close the connection; the block was not persisted.
             }
             counterFailedLoginAttempts.erase(clientIP);  // fresh start
+
+            break;  // close the connection after blocking the IP
           }
         }
 
