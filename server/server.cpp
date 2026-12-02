@@ -20,6 +20,8 @@
 #include <ostream>
 #include <string>
 #include <vector>
+#include <chrono>
+#include <mutex>
 
 // TODO: usernmae und pw vu client eingabe ned vertraua!
 
@@ -31,6 +33,7 @@
 #define MAX 80
 std::string spoolDir;
 std::string blockedIPsFile;
+std::mutex blockFileMutex;
 
 namespace {  // namespace for LDAP constants, so they are not visible outside this file
   constexpr char LDAP_URI[] = "ldap://ldap.technikum-wien.at:389";
@@ -61,7 +64,7 @@ LdapAuthResult authenticateLdap(const std::string& username,
 void handleClient(int clientSocket, std::string clientIP,
                   std::map<std::string, int>& counterFailedLoginAttempts);
 bool addIPBlocker(const std::string& clientIP);
-
+bool isIPBlocked(const std::string& clientIP);
 
 
 int main(int argc, char* argv[]) {
@@ -547,8 +550,12 @@ void handleClient(int clientSocket, std::string clientIP,
     
 
       //TODO: BLOCK: check if IP is blocked 
-//Todo: Where is the blockedIPsFile cleanup? Here?
-
+        //Todo: Where is the blockedIPsFile cleanup? Here?
+      if (isIPBlocked(clientIP)) {
+        send_all(clientSocket, "ERR\n");
+        continue;  // skip LDAP entirely
+      }
+      
 
       const LdapAuthResult loginResult = authenticateLdap(username, password);
       password.clear();  // Clear the password for security reasons
@@ -665,6 +672,8 @@ void handleClient(int clientSocket, std::string clientIP,
 }
 
 bool addIPBlocker(const std::string& clientIP) {
+    std::lock_guard<std::mutex> lock(blockFileMutex); // protect access from multy threading
+
   // https://en.cppreference.com/cpp/io/basic_ofstream
   std::ofstream blockedIPFile(
       blockedIPsFile,
@@ -684,3 +693,21 @@ bool addIPBlocker(const std::string& clientIP) {
 
   return true;  // destructor closes the file automatically
 }
+
+bool isIPBlocked(const std::string& clientIP) {
+  std::ifstream file(blockedIPsFile);
+  std::string line;
+  std::time_t now = std::time(nullptr);
+
+  while (std::getline(file, line)) {
+    size_t sep = line.find(';');
+    if (sep == std::string::npos) continue;
+    if (line.substr(0, sep) != clientIP) continue;
+
+    try {
+      if (std::stoll(line.substr(sep + 1)) > now) return true;  // still blocked
+    } catch (const std::exception&) {}
+  }
+  return false;
+}
+
